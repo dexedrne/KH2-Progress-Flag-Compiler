@@ -105,16 +105,16 @@ def is_hex(text):
 def read_text(path):
     """Read a script. UTF-8 (with or without BOM), falling back to Latin-1."""
     with open(path, "rb") as f:
-        return decode_text(f.read())
+        return decode_text(f.read(), path)
 
 
-def decode_text(raw):
+def decode_text(raw, path=None):
     """Bytes of a text file as text with plain line ends."""
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
         try:
             text = raw.decode("utf-16")
         except UnicodeDecodeError:
-            raise FormatError("this does not look like a text file")
+            raise FormatError("%s: expected a text file" % (path or "input"))
     else:
         try:
             text = raw.decode("utf-8-sig")
@@ -122,7 +122,7 @@ def decode_text(raw):
             text = raw.decode("latin-1")
     text = text.rstrip("\x1a")     # end-of-file mark left by old editors
     if "\x00" in text:
-        raise FormatError("this does not look like a text file")
+        raise FormatError("%s: expected a text file" % (path or "input"))
     return text
 
 
@@ -436,7 +436,7 @@ class _Compiler:
                              % len(parts), line)
         for text_id in parts:
             if not is_hex(text_id):
-                raise self.error("Text string '%s' must be in hexidecimal." % text_id, line)
+                raise self.error("Text string '%s' must be in hexadecimal." % text_id, line)
             if int(text_id, 16) > 0x7FFF:
                 raise self.error("Text string '%s' must fit an unsigned short (0x0000 to 0x7FFF)"
                                  % text_id, line)
@@ -860,7 +860,7 @@ class BarEntry:
         self.index = index          # position in the table of contents
         self.pad = b""              # exact bytes in front of the subfile, before aligning
         self.align = None           # its own alignment; None = the default
-        self.fields = []            # manifest fields
+        self.overlap = 0            # bytes back from the end of data already stored
         self.script = None
         self.file = None
         self.where = None
@@ -913,14 +913,15 @@ def bar_layout(data):
     """
     reserved, entries = parse_bar(data)
     stored = sorted(entries, key=lambda e: (e.offset, len(e.data) != 0, e.index))
-    cursor = 16 + 16 * len(entries)
+    table_end = 16 + 16 * len(entries)
+    cursor = table_end
     for entry in stored:
-        if entry.offset < cursor:
-            raise FormatError("subfile %d (%s) overlaps another subfile or the table of "
-                              "contents; this layout is not supported"
+        if entry.offset < table_end:
+            raise FormatError("subfile %d (%s) overlaps the table of contents"
                               % (entry.index, _entry_label(entry.name)))
+        entry.overlap = max(0, cursor - entry.offset)
         entry.gap = (cursor, data[cursor:entry.offset])
-        cursor = entry.offset + len(entry.data)
+        cursor = max(cursor, entry.offset + len(entry.data))
     tail = data[cursor:]
 
     def fits(entry, alignment, keep=0):
@@ -932,7 +933,7 @@ def bar_layout(data):
     # The alignment most subfiles follow; the others get their own align= and pad=
     default = max(ALIGNMENTS, key=lambda a: (sum(fits(e, a) for e in stored), a))
     for entry in stored:
-        if fits(entry, default):
+        if entry.overlap or fits(entry, default):
             continue
         gap = entry.gap[1]
         # As little filler as possible, with the usual padding after it
@@ -958,15 +959,26 @@ def build_bar(reserved, default_align, entries, tail=b""):
     body = bytearray()
     base = 16 + 16 * count
     for entry in entries:
-        body.extend(entry.pad)
-        position = base + len(body)
-        body.extend(b"\x00" * (_align_up(position, entry.align or default_align) - position))
-        offset = base + len(body)
+        if entry.overlap:
+            start = len(body) - entry.overlap
+            shared = min(entry.overlap, len(entry.data))
+            if start < 0 or entry.pad or entry.align:
+                raise FormatError("%s: invalid overlap with preceding data" % entry.where)
+            if body[start:start + shared] != entry.data[:shared]:
+                raise FormatError("%s: shared bytes differ; remove overlap= to store this entry separately"
+                                  % entry.where)
+            offset = base + start
+        else:
+            body.extend(entry.pad)
+            position = base + len(body)
+            offset = _align_up(position, entry.align or default_align)
+            body.extend(b"\x00" * (offset - position))
+            shared = 0
         if offset + len(entry.data) > 0xFFFFFFFF:
             raise FormatError("the file is too large for a BAR container")
         table[entry.index] = struct.pack("<I4sII", entry.type_id, entry.name,
                                          offset, len(entry.data))
-        body.extend(entry.data)
+        body.extend(entry.data[shared:])
     return (BAR_MAGIC + struct.pack("<I", count) + reserved
             + b"".join(table) + bytes(body) + tail)
 
@@ -987,10 +999,12 @@ def _field_number(fields, key, low, high, where):
     text = fields.pop(key, None)
     if text is None:
         return None
-    if not (text.isascii() and text.isdigit()) or not low <= int(text) <= high:
+    digits = text.lstrip("0") or "0"
+    if (not text.isascii() or not text.isdigit() or len(digits) > len(str(high))
+            or not low <= int(digits) <= high):
         raise FormatError("%s: %s= must be a number from %d to %d, found '%s'"
                           % (where, key, low, high, text))
-    return int(text)
+    return int(digits)
 
 
 def _field_bytes(fields, key, folder, where):
@@ -1088,14 +1102,11 @@ def extract_bar(data, folder, names=None, log=None):
         if label.startswith("#") or stem in RESERVED_FILE_STEMS:
             stem = "entry%02d" % entry.index
         fields = ["name=%s" % label, "type=0x%X" % entry.type_id]
-        text = None
         if label in WORLD_BASES:
             try:
                 text = decompile_world(entry.data, dsa, names, WORLD_BASES[label])
             except (FormatError, ScriptError) as e:
-                if log:
-                    log("%s: kept as a binary file (%s)" % (label, e))
-        if text is not None:
+                raise FormatError("world %s: %s" % (label, e)) from e
             fields.append("script=%s" % new_file(stem, ".txt", text.encode("utf-8")))
         else:
             fields.append("file=%s" % new_file(stem, ".bin", entry.data))
@@ -1104,6 +1115,8 @@ def extract_bar(data, folder, names=None, log=None):
             fields.append(_pad_fields("pad", entry.pad, "pad", pad_files))
             for content in pad_files.values():
                 fields[-1] = "padfile=%s" % new_file("before_" + stem, ".bin", content)
+        if entry.overlap:
+            fields.append("overlap=%d" % entry.overlap)
         if entry.align is not None:
             fields.append("align=%d" % entry.align)
         if position not in in_order:
@@ -1164,6 +1177,7 @@ def build_folder(folder, dsa_path=None, warnings=None):
                 raise FormatError("%s: type= must be a number like 0x2, found '%s'" % (where, text))
             entry.type_id = int(text, 16 if text[:2].lower() == "0x" else 10)
             entry.align = _field_number(fields, "align", 1, 0x10000, where)
+            entry.overlap = _field_number(fields, "overlap", 1, 0xFFFFFFFF, where) or 0
             entry.pad = _field_bytes(fields, "pad", folder, where) or b""
             entry.index = _field_number(fields, "index", 0, 0xFFFFFF, where)
             entry.script = fields.pop("script", None)
@@ -1211,7 +1225,8 @@ def build_folder(folder, dsa_path=None, warnings=None):
     for entry in entries:
         if entry.script is not None:
             raw = _read_member(folder, entry.script, entry.where)
-            entry.data = compile_script(decode_text(raw), dsa, os.path.join(folder, entry.script), warnings)
+            path = os.path.join(folder, entry.script)
+            entry.data = compile_script(decode_text(raw, path), dsa, path, warnings)
     return build_bar(reserved, default_align, entries, tail)
 
 
@@ -1221,15 +1236,16 @@ def build_folder(folder, dsa_path=None, warnings=None):
 
 def process_file(filepath, output_path=None, dsa_path=None, warnings=None):
     """Compile one script file. The .bin is written next to it unless a path is given."""
+    if output_path is None:
+        output_path = os.path.splitext(filepath)[0] + ".bin"
+    if _same_file(filepath, output_path):
+        raise FormatError("the output would replace the script itself, give another name with -o")
     text = read_text(filepath)
     dsa = load_dsa_table(dsa_path)
     if dsa is None and dsa_path:
         raise FormatError("cannot read the DSA file %s" % dsa_path)
     binary_data = compile_script(text, dsa, filepath, warnings)
 
-    # Save the binary data to a .bin file
-    if output_path is None:
-        output_path = os.path.splitext(filepath)[0] + ".bin"
     with open(output_path, "wb") as f:
         f.write(binary_data)
 
@@ -1337,7 +1353,8 @@ def _command_main(argv):
 
     parser = argparse.ArgumentParser(
         prog=os.path.basename(sys.argv[0]),
-        description="KH2FM Progress Flag Script compiler and decompiler.")
+        description="KH2FM Progress Flag Script compiler and decompiler.",
+        epilog="Drag and drop or batch compile: %(prog)s [--cli] FILE.txt [FILE.txt ...]")
     commands = parser.add_subparsers(dest="command", metavar="command")
     commands.required = True
 
@@ -1374,9 +1391,6 @@ def _command_main(argv):
     try:
         if args.command == "compile":
             output = args.output or os.path.splitext(args.script)[0] + ".bin"
-            if _same_file(args.script, output):
-                raise FormatError("the output would replace the script itself, "
-                                  "give another name with -o")
             data = process_file(args.script, output, args.dsa, warnings)
             _print_warnings(warnings)
             print("%s -> %s (%d bytes)" % (args.script, output, len(data)))
@@ -1414,8 +1428,7 @@ def _command_main(argv):
                 if not os.path.isdir(args.folder) or os.listdir(args.folder):
                     raise FormatError("%s already exists and is not an empty folder "
                                       "(use --force to write into it)" % args.folder)
-            files = extract_bar(data, args.folder, Names.load(args.names),
-                                log=lambda m: print("Warning: " + m, file=sys.stderr))
+            files = extract_bar(data, args.folder, Names.load(args.names))
             print("%s -> %s (%d files, checked: builds back to the same bytes)"
                   % (args.bar, args.folder, len(files)))
         elif args.command == "build":
@@ -1450,7 +1463,7 @@ def main(argv=None):
                 stream.reconfigure(errors="backslashreplace")
             except (ValueError, OSError):
                 pass
-    if argv and argv[0] in COMMANDS:
+    if argv and (argv[0] in COMMANDS or argv in (["-h"], ["--help"])):
         return _command_main(argv)
     return _legacy_main(argv)
 
